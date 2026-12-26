@@ -1,63 +1,108 @@
 # hyprbolic
 
-`hyprbolic` is an overview plugin, forked from `hyprexpo`, with the goal of providing a hyperbolic space visualization instead of table in `hyprexpo`.
+`hyprbolic` is a workspace overview plugin for [Hyprland](https://hyprland.org). It's based on `hyprexpo`, but instead of a flat grid, the workspaces are tiles in the hyperbolic plane, shown in the Poincaré disk.
 
-Original `hyprexpo`: https://github.com/hyprwm/hyprland-plugins/tree/main/hyprexpo.
+- Zooms seamlessly out of the current workspace, and into the selected one
+- Infinitely many tiles: every tile of the plane is a place for a workspace, and it's created when you go there
+- Drag the plane around to look at the other workspaces
+- Works with the mouse, keyboard, touch and trackpad gestures
 
-Hyperbolic shader example: thanks to Icy! https://github.com/MasterIceZ/poincare-disk 
-  
-## Config
-A great start to configure this plugin would be adding this code to the `plugin` section of your hyprland configuration file:  
-```ini
-# .config/hypr/hyprland.conf
-plugin {
-    hyprbolic {
-        columns = 3
-        gap_size = 5
-        bg_col = rgb(111111)
-        workspace_method = center current # [center/first] [workspace] e.g. first 1 or center m+1
+Requires Hyprland 0.57 with a Lua config (developed for 0.57.2). Plugins have to be built for the exact Hyprland version you are running, so rebuild it after every update.
 
-        gesture_distance = 300 # how far is the "max" for the gesture
-    }
-}
+## Installing
+
+```sh
+make
 ```
 
-### Properties
+Then load it in `~/.config/hypr/hyprland.lua`. The plugin is loaded after the config was read for the first time, which is why the part that uses it has to be guarded. The config is read again once it's there.
+
+```lua
+hl.plugin.load("/path/to/hyprbolic/hyprbolic.so")
+
+if hl.plugin.hyprbolic then
+    hl.config({
+        plugin = {
+            hyprbolic = {
+                columns = 3,
+                gap_size = 5,
+            },
+        },
+    })
+
+    hl.bind("SUPER + G", function() hl.plugin.hyprbolic.bolic("toggle") end)
+    hl.plugin.hyprbolic.gesture({ fingers = 4, direction = "up" })
+end
+```
+
+## Controls
+
+| input | action |
+| --- | --- |
+| click, tap | go to the workspace |
+| drag | move the plane |
+| arrow keys | move to the next tile |
+| Enter | go to the selected workspace |
+| Escape | close the overview |
+
+## Where workspaces are
+
+The overview opens around the current workspace. The workspaces 1 to 9 start in a 3x3 grid (see `columns`), with 5 at the center of the plane. All others get the free tile that's the closest to it.
+
+Tiles without a workspace show an empty desktop. Looking at them doesn't create anything, only going there does: on a tile of the grid that's its workspace, everywhere else it's the first free number after the grid. As usual in Hyprland, a workspace without windows disappears when you leave it.
+
+Workspaces stay on their tile until the plugin is unloaded. Every monitor has its own plane.
+
+## Config
+
+All of these are in `plugin.hyprbolic`.
 
 | property | type | description | default |
 | --- | --- | --- | --- |
-columns | number | how many desktops are displayed on one line | `3`
-gap_size | number | gap between desktops | `5`
-bg_col | color | color in gaps (between desktops) | `rgb(000000)`
-workspace_method | [center/first] [workspace] | position of the desktops | `center current`
-skip_empty | boolean | whether the grid displays workspaces sequentially by id using selector "r" (`false`) or skips empty workspaces using selector "m" (`true`) | `false`
-gesture_distance | number | how far is the max for the gesture | `300`
+| `columns` | number | size of the grid that the first workspaces start in: with `3`, that's 1 to 9 (1 - 9) | `3` |
+| `gap_size` | number | gap between the workspaces | `5` |
+| `border_size` | number | border of the active and hovered workspace | `3` |
+| `rounding` | number | corner rounding of the workspaces | `8` |
+| `disk_size` | float | diameter of the disk, relative to the shorter side of the monitor. Can be larger than 1 | `0.96` |
+| `bg_col` | color | background and gaps | `0xFF111111` |
+| `empty_opacity` | float | opacity of the tiles without a workspace | `0.5` |
+| `empty_col` | color | their outline | `0x667F8FA6` |
+| `active_col` | color | border of the active workspace | `0xFF7F8FA6` |
+| `hover_col` | color | border of the hovered or selected workspace | `0xFF33CCFF` |
+| `gesture_distance` | number | how far to swipe to open it completely | `200` |
 
-### Keywords
+The animation is the one of `windowsMove`.
 
-| name | description | arguments |
-| -- | -- | -- | 
-| hyprexpo-gesture | same as gesture, but for hyprexpo gestures. Supports: `expo`. | Same as gesture |
+## Functions
 
-### Binding
-```bash
-# hyprland.conf
-bind = MODIFIER, KEY, hyprexpo:expo, OPTION
-```
+`hl.plugin.hyprbolic.bolic(action)`
 
-Example:  
-```bash
-# This will toggle HyprExpo when SUPER+g is pressed
-bind = SUPER, g, hyprexpo:expo, toggle
-```
-
-Here are a list of options you can use:  
-| option | description |
+| action | description |
 | --- | --- |
-toggle | displays if hidden, hide if displayed
-select | selects the hovered desktop
-off | hides the overview
-disable | same as `off`
-on | displays the overview
-enable | same as `on`
+| `toggle` | opens or closes the overview (default) |
+| `select` | goes to the selected or hovered workspace |
+| `on`, `open`, `enable` | opens the overview |
+| `off`, `close`, `disable` | closes the overview |
 
+`hl.plugin.hyprbolic.gesture({ fingers, direction, mods, scale })`
+
+Opens and closes the overview with a trackpad gesture. `mods` and `scale` are optional.
+
+## How it works
+
+A square grid with four tiles per corner doesn't fit in the hyperbolic plane, there is too much space. Here, six tiles meet at every corner. That's why the rows of the grid drift apart, with more tiles in between, and why the plane turns when you drag it in a circle.
+
+Layers on the overlay level (e.g. programs that draw their own cursor) aren't a part of a workspace, they stay on top of the overview.
+
+- `Hyperbolic.hpp`: the math. Points are on the hyperboloid, so that moving around is multiplying with a 3x3 matrix.
+- `Layout.hpp`: remembers which tile belongs to which workspace.
+- `Shaders.hpp`: for every pixel, finds the point in the plane it shows, and where that is on the tile. The empty tiles are a single draw call, no matter how many there are.
+- `DiskRenderer.cpp`: runs the shaders.
+- `overview.cpp`: workspaces, input and animations.
+
+`make test` tests the math.
+
+## Credits
+
+- [hyprexpo](https://github.com/hyprwm/hyprland-plugins), which this plugin was forked from
+- [poincare-disk](https://github.com/MasterIceZ/poincare-disk), the shader that this started with. Thanks to Icy!

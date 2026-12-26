@@ -1,33 +1,32 @@
 #include "OverviewPassElement.hpp"
-#include <hyprland/src/render/OpenGL.hpp>
 #include "overview.hpp"
 
-COverviewPassElement::COverviewPassElement() {
-    ;
+#include <hyprland/src/output/Monitor.hpp>
+#include <hyprland/src/render/Context.hpp>
+
+std::vector<UP<IPassElement>> COverviewPassElement::draw(Render::CRenderContext& ctx) {
+    if (g_pOverview)
+        g_pOverview->draw(ctx);
+    return {};
 }
 
-void COverviewPassElement::draw(const CRegion& damage) {
-    g_pOverview->fullRender();
-}
-
-bool COverviewPassElement::needsLiveBlur() {
+bool COverviewPassElement::needsLiveBlur(Render::CRenderContext& ctx) {
     return false;
 }
 
-bool COverviewPassElement::needsPrecomputeBlur() {
+bool COverviewPassElement::needsPrecomputeBlur(Render::CRenderContext& ctx) {
     return false;
 }
 
-std::optional<CBox> COverviewPassElement::boundingBox() {
-    if (!g_pOverview->pMonitor)
-        return std::nullopt;
-
-    return CBox{{}, g_pOverview->pMonitor->m_size};
+std::optional<CBox> COverviewPassElement::boundingBox(Render::CRenderContext& ctx) {
+    return CBox{{}, ctx.m_data.pMonitor->m_size};
 }
 
-CRegion COverviewPassElement::opaqueRegion() {
-    if (!g_pOverview->pMonitor)
-        return CRegion{};
+CRegion COverviewPassElement::opaqueRegion(Render::CRenderContext& ctx) {
+    return CBox{{}, ctx.m_data.pMonitor->m_size};
+}
 
-    return CBox{{}, g_pOverview->pMonitor->m_size};
+// A window that changes affects a completely different part of the screen, its own damage is meaningless here.
+bool COverviewPassElement::requiresFullDamage(Render::CRenderContext& ctx) {
+    return true;
 }

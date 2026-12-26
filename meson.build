@@ -18,14 +18,13 @@ add_project_arguments(
   ],
   language: 'cpp')
 
-globber = run_command('find', '.', '-name', '*.cpp', check: true)
-src = globber.stdout().strip().split('\n')
-
-hyprland = dependency('hyprland')
+src = files('main.cpp', 'overview.cpp', 'BolicGesture.cpp', 'OverviewPassElement.cpp', 'DiskRenderer.cpp')
 
 shared_module(meson.project_name(), src,
+  name_prefix: '',
   dependencies: [
-    dependency('hyprland'),
+    dependency('hyprland').partial_dependency(compile_args: true, includes: true),
+    dependency('lua').partial_dependency(compile_args: true, includes: true),
     dependency('pixman-1'),
     dependency('libdrm'),
     dependency('pangocairo'),

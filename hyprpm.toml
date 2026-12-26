@@ -1,0 +1,11 @@
+[repository]
+name = "hyprbolic"
+authors = ["plumsirawit"]
+
+[hyprbolic]
+description = "An overview of your workspaces in hyperbolic space"
+authors = ["plumsirawit"]
+output = "hyprbolic.so"
+build = [
+    "make all",
+]

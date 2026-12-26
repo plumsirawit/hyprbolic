@@ -1,641 +1,748 @@
 #include "overview.hpp"
+#include "globals.hpp"
+
+// The renderer has no public API to render a workspace into a framebuffer. Include everything from the standard library
+// that Hyprland might pull in first, it doesn't survive this.
 #include <any>
-#define private public
-#include <hyprland/src/render/Renderer.hpp>
-#include <hyprland/src/Compositor.hpp>
-#include <hyprland/src/desktop/state/FocusState.hpp>
-#include <hyprland/src/config/ConfigValue.hpp>
-#include <hyprland/src/config/ConfigManager.hpp>
-#include <hyprland/src/managers/animation/AnimationManager.hpp>
-#include <hyprland/src/managers/animation/DesktopAnimationManager.hpp>
-#include <hyprland/src/managers/cursor/CursorShapeOverrideController.hpp>
-#include <hyprland/src/managers/input/InputManager.hpp>
-#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
-#include <hyprland/src/helpers/time/Time.hpp>
-#undef private
-#include "OverviewPassElement.hpp"
+#include <cctype>
+#include <chrono>
+#include <expected>
+#include <format>
 #include <fstream>
+#include <functional>
+#include <limits>
+#include <map>
+#include <ranges>
+#include <sstream>
+#include <thread>
+#include <variant>
+#define private   public
+#define protected public
+#include <hyprland/src/output/MonitorResources.hpp>
+#include <hyprland/src/render/Renderer.hpp>
+#undef private
+#undef protected
 
-GLuint LoadShaders(const char * vertex_file_path,const char * fragment_file_path){
+#include <hyprland/src/animation/AnimationManager.hpp>
+#include <hyprland/src/animation/WorkspaceAnimationController.hpp>
+#include <hyprland/src/config/shared/actions/ConfigActions.hpp>
+#include <hyprland/src/config/shared/animation/AnimationTree.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/managers/SessionLockManager.hpp>
+#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
+#include <hyprland/src/managers/input/InputManager.hpp>
+#include <hyprland/src/pointer/cursor/CursorShapeOverrideController.hpp>
+#include <hyprland/src/render/OpenGL.hpp>
+#include <hyprland/src/render/SceneResources.hpp>
+#include <hyprland/src/render/scene/SceneSelection.hpp>
+#include <hyprland/src/state/workspace/Resolver.hpp>
+#include <hyprland/src/state/workspace/State.hpp>
 
-	// Create the shaders
-	GLuint VertexShaderID = glCreateShader(GL_VERTEX_SHADER);
-	GLuint FragmentShaderID = glCreateShader(GL_FRAGMENT_SHADER);
+#include <hyprland/protocols/wlr-layer-shell-unstable-v1.hpp>
+#include <linux/input-event-codes.h>
 
-	// Read the Vertex Shader code from the file
-	std::string VertexShaderCode;
-	std::ifstream VertexShaderStream(vertex_file_path, std::ios::in);
-	if(VertexShaderStream.is_open()){
-		std::stringstream sstr;
-		sstr << VertexShaderStream.rdbuf();
-		VertexShaderCode = sstr.str();
-		VertexShaderStream.close();
-	}else{
-		printf("Impossible to open %s. Are you in the right directory ? Don't forget to read the FAQ !\n", vertex_file_path);
-		getchar();
-		return 0;
-	}
+using namespace Hyperbolic;
 
-	// Read the Fragment Shader code from the file
-	std::string FragmentShaderCode;
-	std::ifstream FragmentShaderStream(fragment_file_path, std::ios::in);
-	if(FragmentShaderStream.is_open()){
-		std::stringstream sstr;
-		sstr << FragmentShaderStream.rdbuf();
-		FragmentShaderCode = sstr.str();
-		FragmentShaderStream.close();
-	}
+// how far the pointer has to move with the button held for it to be a drag instead of a click, in logical pixels
+constexpr double DRAG_THRESHOLD = 8;
 
-	GLint Result = GL_FALSE;
-	int InfoLogLength;
+// tiles that are smaller than this can't be selected with the pointer, in logical pixels
+constexpr double MIN_CLICKABLE = 10;
 
-	// Compile Vertex Shader
-	printf("Compiling shader : %s\n", vertex_file_path);
-	char const * VertexSourcePointer = VertexShaderCode.c_str();
-	glShaderSource(VertexShaderID, 1, &VertexSourcePointer , NULL);
-	glCompileShader(VertexShaderID);
+// How many workspaces are rendered right when opening. All others follow, a few per frame.
+constexpr int RENDER_AT_ONCE   = 9;
+constexpr int RENDER_PER_FRAME = 2;
 
-	// Check Vertex Shader
-	glGetShaderiv(VertexShaderID, GL_COMPILE_STATUS, &Result);
-	glGetShaderiv(VertexShaderID, GL_INFO_LOG_LENGTH, &InfoLogLength);
-	if ( InfoLogLength > 0 ){
-		std::vector<char> VertexShaderErrorMessage(InfoLogLength+1);
-		glGetShaderInfoLog(VertexShaderID, InfoLogLength, NULL, &VertexShaderErrorMessage[0]);
-		printf("%s\n", &VertexShaderErrorMessage[0]);
-	}
+// for how long to update the workspaces in the background after something happened to a window
+constexpr std::chrono::milliseconds REFRESH_TIME{1000};
 
-	// Compile Fragment Shader
-	printf("Compiling shader : %s\n", fragment_file_path);
-	char const * FragmentSourcePointer = FragmentShaderCode.c_str();
-	glShaderSource(FragmentShaderID, 1, &FragmentSourcePointer , NULL);
-	glCompileShader(FragmentShaderID);
+// how far to look for a free number
+constexpr int MAX_WORKSPACE_SEARCH = 1024;
 
-	// Check Fragment Shader
-	glGetShaderiv(FragmentShaderID, GL_COMPILE_STATUS, &Result);
-	glGetShaderiv(FragmentShaderID, GL_INFO_LOG_LENGTH, &InfoLogLength);
-	if ( InfoLogLength > 0 ){
-		std::vector<char> FragmentShaderErrorMessage(InfoLogLength+1);
-		glGetShaderInfoLog(FragmentShaderID, InfoLogLength, NULL, &FragmentShaderErrorMessage[0]);
-		printf("%s\n", &FragmentShaderErrorMessage[0]);
-	}
+// Outlives the overview, so that everything stays where it was
+static CLayout& layoutFor(PHLMONITOR monitor) {
+    struct SEntry {
+        double  aspect  = 0;
+        int     columns = 0;
+        CLayout layout;
+    };
+    static std::map<std::string, SEntry> layouts;
 
-	// Link the program
-	printf("Linking program\n");
-	GLuint ProgramID = glCreateProgram();
-	glAttachShader(ProgramID, VertexShaderID);
-	glAttachShader(ProgramID, FragmentShaderID);
-	glLinkProgram(ProgramID);
+    const double                         ASPECT  = monitor->m_transformedSize.x / monitor->m_transformedSize.y;
+    const int                            COLUMNS = std::clamp<int>(g_config.columns->value(), 1, 9);
 
-	// Check the program
-	glGetProgramiv(ProgramID, GL_LINK_STATUS, &Result);
-	glGetProgramiv(ProgramID, GL_INFO_LOG_LENGTH, &InfoLogLength);
-	if ( InfoLogLength > 0 ){
-		std::vector<char> ProgramErrorMessage(InfoLogLength+1);
-		glGetProgramInfoLog(ProgramID, InfoLogLength, NULL, &ProgramErrorMessage[0]);
-		printf("%s\n", &ProgramErrorMessage[0]);
-	}
-	
-	glDetachShader(ProgramID, VertexShaderID);
-	glDetachShader(ProgramID, FragmentShaderID);
-	
-	glDeleteShader(VertexShaderID);
-	glDeleteShader(FragmentShaderID);
+    // tiles have the shape of the monitor, so if that changes the old positions are meaningless
+    if (const auto IT = layouts.find(monitor->m_name); IT != layouts.end() && (IT->second.aspect != ASPECT || IT->second.columns != COLUMNS))
+        layouts.erase(IT);
 
-	return ProgramID;
+    return layouts.try_emplace(monitor->m_name, SEntry{ASPECT, COLUMNS, CLayout{Hyperbolic::STile{ASPECT}, COLUMNS}}).first->second.layout;
 }
 
-static void damageMonitor(WP<Hyprutils::Animation::CBaseAnimatedVariable> thisptr) {
-    g_pOverview->damage();
+COverview::COverview(PHLMONITOR monitor, bool swipe) :
+    m_monitor(monitor), m_shape(monitor->m_transformedSize.x / monitor->m_transformedSize.y), m_resolution(monitor->m_transformedSize), m_layout(layoutFor(monitor)),
+    m_activeWorkspace(monitor->m_activeWorkspace), m_swiping(swipe) {
+
+    if (!g_pDiskRenderer)
+        g_pDiskRenderer = std::make_unique<CDiskRenderer>();
+    if (!g_pDiskRenderer->good())
+        return;
+
+    // Our own blur buffer etc., so that rendering other workspaces doesn't mess with what's on the monitor.
+    m_sceneResources = makeShared<Render::CSceneResources>(g_pHyprRenderer->createFB("hyprbolic blur"));
+
+    if (!renderWorkspace(nullptr, m_emptyFB)) {
+        m_emptyFB.reset();
+        return;
+    }
+
+    // We zoom out of the current workspace, and stay there until the user moves
+    syncWorkspaces();
+    m_zoom     = home();
+    m_viewFrom = m_viewTo = m_zoom.inverse();
+
+    const auto ANIMCONFIG = Config::animationTree()->getAnimationPropertyConfig("windowsMove");
+    Animation::mgr()->createAnimation(0.F, m_progress, ANIMCONFIG, AVARDAMAGE_NONE);
+    Animation::mgr()->createAnimation(1.F, m_pan, ANIMCONFIG, AVARDAMAGE_NONE);
+    renderMissing(RENDER_AT_ONCE);
+    m_progress->setUpdateCallback([this](auto) { damage(); });
+    m_pan->setUpdateCallback([this](auto) { damage(); });
+
+    if (!swipe)
+        *m_progress = 1.F;
+
+    Pointer::Cursor::overrideController->setOverride("left_ptr", Pointer::Cursor::CURSOR_OVERRIDE_UNKNOWN);
+    registerListeners();
+    damage();
 }
 
 COverview::~COverview() {
-    g_pHyprRenderer->makeEGLCurrent();
-    images.clear(); // otherwise we get a vram leak
-    Cursor::overrideController->unsetOverride(Cursor::CURSOR_OVERRIDE_UNKNOWN);
-    g_pHyprOpenGL->markBlurDirtyForMonitor(pMonitor.lock());
+    Render::GL::g_pHyprOpenGL->makeEGLCurrent();
+    m_tiles.clear();
+    Pointer::Cursor::overrideController->unsetOverride(Pointer::Cursor::CURSOR_OVERRIDE_UNKNOWN);
+
+    if (const auto MONITOR = m_monitor.lock()) {
+        MONITOR->recheckSolitary();
+        g_pHyprRenderer->damageMonitor(MONITOR);
+    }
 }
 
-COverview::COverview(PHLWORKSPACE startedOn_, bool swipe_) : startedOn(startedOn_), swipe(swipe_) {
-    const auto PMONITOR = Desktop::focusState()->monitor();
-    pMonitor            = PMONITOR;
-
-    static auto* const* PCOLUMNS = (Hyprlang::INT* const*)HyprlandAPI::getConfigValue(PHANDLE, "plugin:hyprbolic:columns")->getDataStaticPtr();
-    static auto* const* PGAPS    = (Hyprlang::INT* const*)HyprlandAPI::getConfigValue(PHANDLE, "plugin:hyprbolic:gap_size")->getDataStaticPtr();
-    static auto* const* PCOL     = (Hyprlang::INT* const*)HyprlandAPI::getConfigValue(PHANDLE, "plugin:hyprbolic:bg_col")->getDataStaticPtr();
-    static auto* const* PSKIP    = (Hyprlang::INT* const*)HyprlandAPI::getConfigValue(PHANDLE, "plugin:hyprbolic:skip_empty")->getDataStaticPtr();
-    static auto const*  PMETHOD  = (Hyprlang::STRING const*)HyprlandAPI::getConfigValue(PHANDLE, "plugin:hyprbolic:workspace_method")->getDataStaticPtr();
-
-    SIDE_LENGTH = **PCOLUMNS;
-    GAP_WIDTH   = **PGAPS;
-    BG_COLOR    = **PCOL;
-
-    // process the method
-    bool     methodCenter  = true;
-    int      methodStartID = pMonitor->activeWorkspaceID();
-    CVarList method{*PMETHOD, 0, 's', true};
-    if (method.size() < 2)
-        Log::logger->log(Log::ERR, "[he] invalid workspace_method");
-    else {
-        methodCenter  = method[0] == "center";
-        methodStartID = getWorkspaceIDNameFromString(method[1]).id;
-        if (methodStartID == WORKSPACE_INVALID)
-            methodStartID = pMonitor->activeWorkspaceID();
-    }
-
-    images.resize(SIDE_LENGTH * SIDE_LENGTH);
-
-    // r includes empty workspaces; m skips over them
-    std::string selector = **PSKIP ? "m" : "r";
-
-    if (methodCenter) {
-        int currentID = methodStartID;
-        int firstID   = currentID;
-
-        int backtracked = 0;
-
-        // Initialize tiles to WORKSPACE_INVALID; cliking one of these results
-        // in changing to "emptynm" (next empty workspace). Tiles with this id
-        // will only remain if skip_empty is on.
-        for (size_t i = 0; i < images.size(); i++) {
-            images[i].workspaceID = WORKSPACE_INVALID;
-        }
-
-        // Scan through workspaces lower than methodStartID until we wrap; count how many
-        for (size_t i = 1; i < images.size() / 2; ++i) {
-            currentID = getWorkspaceIDNameFromString(selector + "-" + std::to_string(i)).id;
-            if (currentID >= firstID)
-                break;
-
-            backtracked++;
-            firstID = currentID;
-        }
-
-        // Scan through workspaces higher than methodStartID. If using "m"
-        // (skip_empty), stop when we wrap, leaving the rest of the workspace
-        // ID's set to WORKSPACE_INVALID
-        for (size_t i = 0; i < (size_t)(SIDE_LENGTH * SIDE_LENGTH); ++i) {
-            auto& image = images[i];
-            if ((int64_t)i - backtracked < 0) {
-                currentID = getWorkspaceIDNameFromString(selector + std::to_string((int64_t)i - backtracked)).id;
-            } else {
-                currentID = getWorkspaceIDNameFromString(selector + "+" + std::to_string((int64_t)i - backtracked)).id;
-                if (i > 0 && currentID == firstID)
-                    break;
-            }
-            image.workspaceID = currentID;
-        }
-
-    } else {
-        int currentID         = methodStartID;
-        images[0].workspaceID = currentID;
-
-        auto PWORKSPACESTART = g_pCompositor->getWorkspaceByID(currentID);
-        if (!PWORKSPACESTART)
-            PWORKSPACESTART = CWorkspace::create(currentID, pMonitor.lock(), std::to_string(currentID));
-
-        pMonitor->m_activeWorkspace = PWORKSPACESTART;
-
-        // Scan through workspaces higher than methodStartID. If using "m"
-        // (skip_empty), stop when we wrap, leaving the rest of the workspace
-        // ID's set to WORKSPACE_INVALID
-        for (size_t i = 1; i < (size_t)(SIDE_LENGTH * SIDE_LENGTH); ++i) {
-            auto& image = images[i];
-            currentID   = getWorkspaceIDNameFromString(selector + "+" + std::to_string(i)).id;
-            if (currentID <= methodStartID)
-                break;
-            image.workspaceID = currentID;
-        }
-
-        pMonitor->m_activeWorkspace = startedOn;
-    }
-
-    g_pHyprRenderer->makeEGLCurrent();
-
-    Vector2D tileSize       = pMonitor->m_size / SIDE_LENGTH;
-    Vector2D tileRenderSize = (pMonitor->m_size - Vector2D{GAP_WIDTH * pMonitor->m_scale, GAP_WIDTH * pMonitor->m_scale} * (SIDE_LENGTH - 1)) / SIDE_LENGTH;
-    CBox     monbox{0, 0, tileSize.x * 2, tileSize.y * 2};
-
-    if (!ENABLE_LOWRES)
-        monbox = {{0, 0}, pMonitor->m_pixelSize};
-
-    int          currentid = 0;
-
-    PHLWORKSPACE openSpecial = PMONITOR->m_activeSpecialWorkspace;
-    if (openSpecial)
-        PMONITOR->m_activeSpecialWorkspace.reset();
-
-    g_pHyprRenderer->m_bBlockSurfaceFeedback = true;
-
-    startedOn->m_visible = false;
-
-    for (size_t i = 0; i < (size_t)(SIDE_LENGTH * SIDE_LENGTH); ++i) {
-        COverview::SWorkspaceImage& image = images[i];
-        image.fb.alloc(monbox.w, monbox.h, PMONITOR->m_output->state->state().drmFormat);
-
-        CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
-        g_pHyprRenderer->beginRender(PMONITOR, fakeDamage, RENDER_MODE_FULL_FAKE, nullptr, &image.fb);
-
-        g_pHyprOpenGL->clear(CHyprColor{0, 0, 0, 1.0});
-
-        const auto PWORKSPACE = g_pCompositor->getWorkspaceByID(image.workspaceID);
-
-        if (PWORKSPACE == startedOn)
-            currentid = i;
-
-        if (PWORKSPACE) {
-            image.pWorkspace            = PWORKSPACE;
-            PMONITOR->m_activeWorkspace = PWORKSPACE;
-            g_pDesktopAnimationManager->startAnimation(PWORKSPACE, CDesktopAnimationManager::ANIMATION_TYPE_IN, true, true);
-            PWORKSPACE->m_visible = true;
-
-            if (PWORKSPACE == startedOn)
-                PMONITOR->m_activeSpecialWorkspace = openSpecial;
-
-            g_pHyprRenderer->renderWorkspace(PMONITOR, PWORKSPACE, Time::steadyNow(), monbox);
-
-            PWORKSPACE->m_visible = false;
-            g_pDesktopAnimationManager->startAnimation(PWORKSPACE, CDesktopAnimationManager::ANIMATION_TYPE_OUT, false, true);
-
-            if (PWORKSPACE == startedOn)
-                PMONITOR->m_activeSpecialWorkspace.reset();
-        } else
-            g_pHyprRenderer->renderWorkspace(PMONITOR, PWORKSPACE, Time::steadyNow(), monbox);
-
-        image.box = {(i % SIDE_LENGTH) * tileRenderSize.x + (i % SIDE_LENGTH) * GAP_WIDTH, (i / SIDE_LENGTH) * tileRenderSize.y + (i / SIDE_LENGTH) * GAP_WIDTH, tileRenderSize.x,
-                     tileRenderSize.y};
-
-        g_pHyprOpenGL->m_renderData.blockScreenShader = true;
-        g_pHyprRenderer->endRender();
-    }
-
-    g_pHyprRenderer->m_bBlockSurfaceFeedback = false;
-
-    PMONITOR->m_activeSpecialWorkspace = openSpecial;
-    PMONITOR->m_activeWorkspace        = startedOn;
-    startedOn->m_visible               = true;
-    g_pDesktopAnimationManager->startAnimation(startedOn, CDesktopAnimationManager::ANIMATION_TYPE_IN, true, true);
-
-    // zoom on the current workspace.
-    // const auto& TILE = images[std::clamp(currentid, 0, SIDE_LENGTH * SIDE_LENGTH)];
-
-    g_pAnimationManager->createAnimation(pMonitor->m_size * pMonitor->m_size / tileSize, size, g_pConfigManager->getAnimationPropertyConfig("windowsMove"), AVARDAMAGE_NONE);
-    g_pAnimationManager->createAnimation((-((pMonitor->m_size / (double)SIDE_LENGTH) * Vector2D{currentid % SIDE_LENGTH, currentid / SIDE_LENGTH}) * pMonitor->m_scale) *
-                                             (pMonitor->m_size / tileSize),
-                                         pos, g_pConfigManager->getAnimationPropertyConfig("windowsMove"), AVARDAMAGE_NONE);
-
-    size->setUpdateCallback(damageMonitor);
-    pos->setUpdateCallback(damageMonitor);
-
-    if (!swipe) {
-        *size = pMonitor->m_size;
-        *pos  = {0, 0};
-
-        size->setCallbackOnEnd([this](auto) { redrawAll(true); });
-    }
-
-    openedID = currentid;
-
-    Cursor::overrideController->setOverride("left_ptr", Cursor::CURSOR_OVERRIDE_UNKNOWN);
-
-    lastMousePosLocal = g_pInputManager->getMouseCoordsInternal() - pMonitor->m_position;
-
-    auto onCursorMove = [this](Event::SCallbackInfo& info) {
-        if (closing)
-            return;
-
-        info.cancelled    = true;
-        lastMousePosLocal = g_pInputManager->getMouseCoordsInternal() - pMonitor->m_position;
-    };
-
-    auto onCursorSelect = [this](Event::SCallbackInfo& info) {
-        if (closing)
-            return;
-
-        info.cancelled = true;
-
-        selectHoveredWorkspace();
-
-        close();
-    };
-
-    mouseMoveHook = Event::bus()->m_events.input.mouse.move.listen([onCursorMove](Vector2D, Event::SCallbackInfo& info) { onCursorMove(info); });
-    touchMoveHook = Event::bus()->m_events.input.touch.motion.listen([onCursorMove](ITouch::SMotionEvent, Event::SCallbackInfo& info) { onCursorMove(info); });
-
-    mouseButtonHook = Event::bus()->m_events.input.mouse.button.listen([onCursorSelect](IPointer::SButtonEvent, Event::SCallbackInfo& info) { onCursorSelect(info); });
-    touchDownHook   = Event::bus()->m_events.input.touch.down.listen([onCursorSelect](ITouch::SDownEvent, Event::SCallbackInfo& info) { onCursorSelect(info); });
-
-    glGenVertexArrays(1, &VertexArrayID);
-    glBindVertexArray(VertexArrayID);
-    static const GLfloat g_buf_data[] = {
-        -1.0f, -1.0f,
-        1.0f, -1.0f,
-        -1.0f, 1.0f,
-        1.0f, 1.0f
-    };
-    // This will identify our vertex buffer
-    // Generate 1 buffer, put the resulting identifier in vertexbuffer
-    glGenBuffers(1, &vertexbuffer);
-    // The following commands will talk about our 'vertexbuffer' buffer
-    glBindBuffer(GL_ARRAY_BUFFER, vertexbuffer);
-    // Give our vertices to OpenGL.
-    glBufferData(GL_ARRAY_BUFFER, sizeof(g_buf_data), g_buf_data, GL_STATIC_DRAW);    
+bool COverview::good() const {
+    return g_pDiskRenderer->good() && m_emptyFB;
 }
 
-void COverview::selectHoveredWorkspace() {
-    if (closing)
-        return;
+//
+// workspaces
+//
 
-    // get tile x,y
-    int x     = lastMousePosLocal.x / pMonitor->m_size.x * SIDE_LENGTH;
-    int y     = lastMousePosLocal.y / pMonitor->m_size.y * SIDE_LENGTH;
-    closeOnID = x + y * SIDE_LENGTH;
+// Workspaces can come and go at any time
+void COverview::syncWorkspaces() {
+    std::erase_if(m_tiles, [&](const auto& t) { return !t.workspace || t.workspace->m_monitor != m_monitor; });
+
+    std::vector<PHLWORKSPACE> added;
+    for (const auto& ref : State::Workspace::state()->workspaces()) {
+        const auto WORKSPACE = ref.lock();
+        if (WORKSPACE && WORKSPACE->m_monitor == m_monitor && WORKSPACE->type() != Workspace::eWorkspaceType::SPECIAL &&
+            !std::ranges::any_of(m_tiles, [&](const auto& t) { return t.workspace == WORKSPACE; }))
+            added.emplace_back(WORKSPACE);
+    }
+
+    // in order: named ones last
+    std::ranges::sort(added, {}, [](const auto& w) { return std::pair{w->numberedID().value_or(std::numeric_limits<int32_t>::max()), w->addressableName()}; });
+    for (const auto& w : added) {
+        m_tiles.emplace_back(STile{.workspace = w, .placement = m_layout.place(w->addressableName())});
+    }
 }
 
-void COverview::redrawID(int id, bool forcelowres) {
-    if (!pMonitor)
-        return;
+// The name of the workspace to create when going to an empty tile
+std::string COverview::newWorkspaceAt(const SIsometry& placement) const {
+    const auto TAKEN = [](const std::string& name) {
+        return std::ranges::any_of(State::Workspace::state()->workspaces(), [&](const auto& w) { return w->addressableName() == name; });
+    };
 
-    if (pMonitor->m_activeWorkspace != startedOn && !closing) {
-        // likely user changed.
-        onWorkspaceChange();
+    // Somebody was here before
+    if (const auto NAME = m_layout.at(placement); NAME && !TAKEN(*NAME))
+        return std::ranges::all_of(*NAME, ::isdigit) ? *NAME : "name:" + *NAME;
+
+    // The first free number. r~n is the nth workspace that may be on this monitor.
+    const auto MONITOR = m_monitor.lock();
+    for (int i = 1; i <= MAX_WORKSPACE_SEARCH; ++i) {
+        const auto TARGET = State::Workspace::resolver()->getWorkspaceTargetFromString("r~" + std::to_string(i), MONITOR);
+        if (!TARGET.valid())
+            break;
+        const auto NUMBER = std::get_if<Workspace::SWorkspaceNumberedID>(&*TARGET.id);
+        if (NUMBER && !m_layout.isReserved(NUMBER->value) && !TAKEN(TARGET.address))
+            return TARGET.address;
+    }
+    return "";
+}
+
+COverview::STile* COverview::workspaceAt(const SIsometry& placement) {
+    const auto IT = std::ranges::find_if(m_tiles, [&](const auto& t) { return sameTile(t.placement, placement); });
+    return IT == m_tiles.end() ? nullptr : &*IT;
+}
+
+SIsometry COverview::home() const {
+    return m_layout.place(m_activeWorkspace->addressableName());
+}
+
+void COverview::onWorkspaceChanged() {
+    m_activeWorkspace = m_monitor->m_activeWorkspace;
+    syncWorkspaces();
+    closeTo(home(), false);
+}
+
+//
+// rendering
+//
+
+bool COverview::ensureFramebuffer(SP<Render::IFramebuffer>& fb) {
+    if (!fb)
+        fb = g_pHyprRenderer->createFB("hyprbolic workspace");
+
+    // Same format and color space as the monitor's own buffers, we copy the pixels as they are.
+    const auto RESOURCES = m_monitor->resources();
+    if (!RESOURCES)
+        return false;
+
+    if (fb->m_size != m_resolution || fb->m_drmFormat != RESOURCES->m_drmFormat)
+        fb->alloc(m_resolution.x, m_resolution.y, RESOURCES->m_drmFormat);
+    fb->setImageDescription(RESOURCES->m_imageDescription);
+
+    return fb->isAllocated();
+}
+
+bool COverview::renderWorkspace(PHLWORKSPACE workspace, SP<Render::IFramebuffer>& fb) {
+    const auto MONITOR = m_monitor.lock();
+    // The one that would be on the screen without us. Goes through the normal code path, so it's exactly what the user
+    // saw a moment ago, including special workspaces.
+    const bool ACTIVE = workspace && workspace == MONITOR->m_activeWorkspace;
+
+    if (!ensureFramebuffer(fb))
+        return false;
+
+    CRegion                damage{CBox{{}, m_resolution}};
+    Render::SRenderOptions options;
+    options.sceneResources = m_sceneResources;
+    if (!g_pHyprRenderer->beginRender(MONITOR, damage, Render::RENDER_MODE_FULL_FAKE, nullptr, fb, false, options)) {
+        LOG(Log::ERR, "[hyprbolic] couldn't render workspace {}", workspace ? workspace->addressableName() : "(empty)");
+        return false;
     }
 
-    blockOverviewRendering = true;
+    const auto NOW = Time::steadyNow();
+    auto&      ctx = g_pHyprRenderer->context();
 
-    g_pHyprRenderer->makeEGLCurrent();
+    ctx.m_data.blockScreenShader = true; // will be applied to the overview as a whole
+    // Apps wait for this before they draw their next frame, so only the active workspace stays alive.
+    ctx.m_blockSurfaceFeedback = !ACTIVE;
 
-    id = std::clamp(id, 0, SIDE_LENGTH * SIDE_LENGTH);
+    g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{{0, 0, 0, 1}}, damage);
+    g_pHyprRenderer->startRenderPass(ctx);
 
-    Vector2D tileSize       = pMonitor->m_size / SIDE_LENGTH;
-    Vector2D tileRenderSize = (pMonitor->m_size - Vector2D{GAP_WIDTH, GAP_WIDTH} * (SIDE_LENGTH - 1)) / SIDE_LENGTH;
-    CBox     monbox{0, 0, tileSize.x * 2, tileSize.y * 2};
+    // Not a part of the workspace, those are drawn on top of the overview. See hkRenderWorkspace().
+    auto&      overlays = MONITOR->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY];
+    const auto OVERLAYS = std::exchange(overlays, {});
 
-    if (!forcelowres && (size->value() != pMonitor->m_size || closing))
-        monbox = {{0, 0}, pMonitor->m_pixelSize};
+    m_renderingTile = true;
+    if (workspace && !ACTIVE)
+        g_pHyprRenderer->renderWorkspace(ctx, workspace, NOW, Render::eSceneMode::WORKSPACE_WITH_SHELL);
+    else
+        g_pHyprRenderer->renderWorkspace(ctx, MONITOR, workspace, NOW, CBox{{}, m_resolution});
+    m_renderingTile = false;
 
-    if (!ENABLE_LOWRES)
-        monbox = {{0, 0}, pMonitor->m_pixelSize};
+    overlays = OVERLAYS;
 
-    auto& image = images[id];
-
-    if (image.fb.m_size != monbox.size()) {
-        image.fb.release();
-        image.fb.alloc(monbox.w, monbox.h, pMonitor->m_output->state->state().drmFormat);
-    }
-
-    CRegion fakeDamage{0, 0, INT16_MAX, INT16_MAX};
-    g_pHyprRenderer->beginRender(pMonitor.lock(), fakeDamage, RENDER_MODE_FULL_FAKE, nullptr, &image.fb);
-
-    g_pHyprOpenGL->clear(CHyprColor{0, 0, 0, 1.0});
-
-    const auto   PWORKSPACE = image.pWorkspace;
-
-    PHLWORKSPACE openSpecial = pMonitor->m_activeSpecialWorkspace;
-    if (openSpecial)
-        pMonitor->m_activeSpecialWorkspace.reset();
-
-    startedOn->m_visible = false;
-
-    if (PWORKSPACE) {
-        pMonitor->m_activeWorkspace = PWORKSPACE;
-        g_pDesktopAnimationManager->startAnimation(PWORKSPACE, CDesktopAnimationManager::ANIMATION_TYPE_IN, true, true);
-        PWORKSPACE->m_visible = true;
-
-        if (PWORKSPACE == startedOn)
-            pMonitor->m_activeSpecialWorkspace = openSpecial;
-
-        g_pHyprRenderer->renderWorkspace(pMonitor.lock(), PWORKSPACE, Time::steadyNow(), monbox);
-
-        PWORKSPACE->m_visible = false;
-        g_pDesktopAnimationManager->startAnimation(PWORKSPACE, CDesktopAnimationManager::ANIMATION_TYPE_OUT, false, true);
-
-        if (PWORKSPACE == startedOn)
-            pMonitor->m_activeSpecialWorkspace.reset();
-    } else
-        g_pHyprRenderer->renderWorkspace(pMonitor.lock(), PWORKSPACE, Time::steadyNow(), monbox);
-
-    g_pHyprOpenGL->m_renderData.blockScreenShader = true;
     g_pHyprRenderer->endRender();
-
-    pMonitor->m_activeSpecialWorkspace = openSpecial;
-    pMonitor->m_activeWorkspace        = startedOn;
-    startedOn->m_visible               = true;
-    g_pDesktopAnimationManager->startAnimation(startedOn, CDesktopAnimationManager::ANIMATION_TYPE_IN, true, true);
-
-    blockOverviewRendering = false;
+    CDiskRenderer::generateMipmaps(fb->getTexture());
+    return true;
 }
 
-void COverview::redrawAll(bool forcelowres) {
-    if (!pMonitor)
-        return;
-    for (size_t i = 0; i < (size_t)(SIDE_LENGTH * SIDE_LENGTH); ++i) {
-        redrawID(i, forcelowres);
+// Renders the workspaces that weren't yet, starting with those we look at
+void COverview::renderMissing(int max) {
+    std::vector<STile*> missing;
+    for (auto& t : m_tiles) {
+        if (!t.fb)
+            missing.emplace_back(&t);
     }
-}
+    if (missing.empty())
+        return;
 
-void COverview::damage() {
-    blockDamageReporting = true;
-    g_pHyprRenderer->damageMonitor(pMonitor.lock());
-    blockDamageReporting = false;
-}
-
-void COverview::onDamageReported() {
-    damageDirty = true;
-
-    Vector2D SIZE = size->value();
-
-    Vector2D tileSize       = (SIZE / SIDE_LENGTH);
-    Vector2D tileRenderSize = (SIZE - Vector2D{GAP_WIDTH, GAP_WIDTH} * (SIDE_LENGTH - 1)) / SIDE_LENGTH;
-    // const auto& TILE           = images[std::clamp(openedID, 0, SIDE_LENGTH * SIDE_LENGTH)];
-    CBox texbox = CBox{(openedID % SIDE_LENGTH) * tileRenderSize.x + (openedID % SIDE_LENGTH) * GAP_WIDTH,
-                       (openedID / SIDE_LENGTH) * tileRenderSize.y + (openedID / SIDE_LENGTH) * GAP_WIDTH, tileRenderSize.x, tileRenderSize.y}
-                      .translate(pMonitor->m_position);
+    const auto VIEW = currentView();
+    std::ranges::sort(missing, {}, [&](const auto* t) { return (VIEW * t->placement).origin().z; });
+    for (auto* t : missing | std::views::take(max)) {
+        SP<Render::IFramebuffer> fb;
+        if (renderWorkspace(t->workspace.lock(), fb))
+            t->fb = fb;
+    }
 
     damage();
-
-    blockDamageReporting = true;
-    g_pHyprRenderer->damageBox(texbox);
-    blockDamageReporting = false;
-    g_pCompositor->scheduleFrameForMonitor(pMonitor.lock());
 }
 
-void COverview::close() {
-    if (closing)
+// Takes turns, one workspace per frame
+void COverview::renderChanged() {
+    if (!m_refreshUntil)
         return;
+    if (Time::steadyNow() > *m_refreshUntil)
+        m_refreshUntil.reset();
 
-    const int   ID = closeOnID == -1 ? openedID : closeOnID;
-
-    const auto& TILE = images[std::clamp(ID, 0, SIDE_LENGTH * SIDE_LENGTH)];
-
-    Vector2D    tileSize = (pMonitor->m_size / SIDE_LENGTH);
-
-    size->warp();
-    pos->warp();
-
-    *size = pMonitor->m_size * pMonitor->m_size / tileSize;
-    *pos  = (-((pMonitor->m_size / (double)SIDE_LENGTH) * Vector2D{ID % SIDE_LENGTH, ID / SIDE_LENGTH}) * pMonitor->m_scale) * (pMonitor->m_size / tileSize);
-
-    closing = true;
-
-    redrawAll();
-
-    if (TILE.workspaceID != pMonitor->activeWorkspaceID()) {
-        pMonitor->setSpecialWorkspace(0);
-
-        // If this tile's workspace was WORKSPACE_INVALID, move to the next
-        // empty workspace. This should only happen if skip_empty is on, in
-        // which case some tiles will be left with this ID intentionally.
-        const int  NEWID = TILE.workspaceID == WORKSPACE_INVALID ? getWorkspaceIDNameFromString("emptynm").id : TILE.workspaceID;
-
-        const auto NEWIDWS = g_pCompositor->getWorkspaceByID(NEWID);
-
-        const auto OLDWS = pMonitor->m_activeWorkspace;
-
-        if (!NEWIDWS)
-            g_pKeybindManager->changeworkspace(std::to_string(NEWID));
-        else
-            g_pKeybindManager->changeworkspace(NEWIDWS->getConfigName());
-
-        g_pDesktopAnimationManager->startAnimation(pMonitor->m_activeWorkspace, CDesktopAnimationManager::ANIMATION_TYPE_IN, true, true);
-        g_pDesktopAnimationManager->startAnimation(OLDWS, CDesktopAnimationManager::ANIMATION_TYPE_OUT, false, true);
-
-        startedOn = pMonitor->m_activeWorkspace;
-    }
-
-    size->setCallbackOnEnd([](auto) { g_pEventLoopManager->doLater([] { g_pOverview.reset(); }); });
-}
-
-void COverview::onPreRender() {
-    if (damageDirty) {
-        damageDirty = false;
-        redrawID(closing ? (closeOnID == -1 ? openedID : closeOnID) : openedID);
-    }
-}
-
-void COverview::onWorkspaceChange() {
-    if (valid(startedOn))
-        g_pDesktopAnimationManager->startAnimation(startedOn, CDesktopAnimationManager::ANIMATION_TYPE_OUT, false, true);
-    else
-        startedOn = pMonitor->m_activeWorkspace;
-
-    for (size_t i = 0; i < (size_t)(SIDE_LENGTH * SIDE_LENGTH); ++i) {
-        if (images[i].workspaceID != pMonitor->activeWorkspaceID())
+    for (size_t i = 0; i < m_tiles.size(); ++i) {
+        auto& tile = m_tiles[m_nextRefresh++ % m_tiles.size()];
+        if (tile.workspace == m_activeWorkspace || !tile.fb)
             continue;
-
-        openedID = i;
+        renderWorkspace(tile.workspace.lock(), tile.fb);
         break;
     }
 
-    closeOnID = openedID;
-    if (!closing)
-        close();
+    damage();
 }
 
-void COverview::render() {
-    g_pHyprRenderer->m_renderPass.add(makeUnique<COverviewPassElement>());
+bool COverview::replacesWorkspace(PHLMONITOR monitor) const {
+    return !m_renderingTile && !m_destroyQueued && m_monitor == monitor;
 }
 
-void COverview::fullRender() {
-    const auto GAPSIZE = (closing ? (1.0 - size->getPercent()) : size->getPercent()) * GAP_WIDTH;
+void COverview::onPreChecks() {
+    // Fullscreen windows bypass normal rendering, which would bypass us as well.
+    m_monitor->m_solitaryClient.reset();
+}
 
-    if (pMonitor->m_activeWorkspace != startedOn && !closing) {
-        // likely user changed.
-        onWorkspaceChange();
+void COverview::onPreRender() {
+    if (m_destroyQueued)
+        return;
+
+    if (g_pSessionLockManager->isSessionLocked() || m_monitor->m_transformedSize != m_resolution || !m_monitor->m_activeWorkspace) {
+        destroyLater();
+        return;
     }
 
-    Vector2D SIZE = size->value();
-
-    Vector2D tileSize       = (SIZE / SIDE_LENGTH);
-    Vector2D tileRenderSize = (SIZE - Vector2D{GAPSIZE, GAPSIZE} * (SIDE_LENGTH - 1)) / SIDE_LENGTH;
-
-    g_pHyprOpenGL->clear(BG_COLOR.stripA());
-
-    for (size_t y = 0; y < (size_t)SIDE_LENGTH; ++y) {
-        for (size_t x = 0; x < (size_t)SIDE_LENGTH; ++x) {
-            CBox texbox = {x * tileRenderSize.x + x * GAPSIZE, y * tileRenderSize.y + y * GAPSIZE, tileRenderSize.x, tileRenderSize.y};
-            texbox.scale(pMonitor->m_scale).translate(pos->value());
-            texbox.round();
-            CRegion damage{0, 0, INT16_MAX, INT16_MAX};
-            g_pHyprOpenGL->renderTextureInternal(images[x + y * SIDE_LENGTH].fb.getTexture(), texbox, {.damage = &damage, .a = 1.0});
-        }
+    if (m_monitor->m_activeWorkspace != m_activeWorkspace) {
+        // The user switched with a keybind
+        onWorkspaceChanged();
+        if (m_destroyQueued)
+            return;
     }
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    GLuint programID = LoadShaders( "/home/sirawit/Documents/hyprbolic/shaders/HyperbolicVertexShader.glsl", "/home/sirawit/Documents/hyprbolic/shaders/HyperbolicFragmentShder.glsl" );
-    glUseProgram(programID);
-    GLuint u_resolution_loc = glGetUniformLocation(programID, "u_resolution");
-    GLuint u_center_loc = glGetUniformLocation(programID, "u_center");
-    glUniform2f(u_resolution_loc, SIZE.x, SIZE.y);
-    glUniform2f(u_center_loc, 0.0, 0.0);
-    // 1st attribute buffer : vertices
-    glEnableVertexAttribArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, vertexbuffer);
-    glVertexAttribPointer(
-    0,                  // attribute 0. No particular reason for 0, but must match the layout in the shader.
-    2,                  // size
-    GL_FLOAT,           // type
-    GL_FALSE,           // normalized?
-    0,                  // stride
-    (void*)0            // array buffer offset
-    );
-    
-    // Draw the triangle !
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glDisableVertexAttribArray(0);
+
+    syncWorkspaces();
+    for (auto& t : m_tiles) {
+        if (t.workspace == m_activeWorkspace)
+            renderWorkspace(m_activeWorkspace, t.fb);
+    }
+    renderMissing(RENDER_PER_FRAME);
+    renderChanged();
 }
 
-static float lerp(const float& from, const float& to, const float perc) {
-    return (to - from) * perc + from;
+void COverview::draw(Render::CRenderContext& ctx) {
+    const float                 PROGRESS   = std::clamp(m_progress->value(), 0.F, 1.F);
+    // in the center, a hyperbolic unit is this many pixels
+    const float                 UNIT  = diskRadius() / 2;
+    const float                 SCALE = m_monitor->m_scale;
+    const auto                  COLOR = [&](const auto& value) { return g_pHyprRenderer->getConvertedColor(ctx, CHyprColor(value->value())); };
+
+    // Klein units get larger towards the edges of a tile, which is where these are used
+    const float                 KLEINUNIT  = UNIT / (1 - m_shape.kleinWidth * m_shape.kleinHeight);
+    const float                 BORDERSIZE = PROGRESS * g_config.borderSize->value() * SCALE / KLEINUNIT;
+
+    const CDiskRenderer::SFrame FRAME{
+        .resolution = m_resolution,
+        .projection = currentProjection(),
+        .view       = currentView(),
+        .tile       = m_shape,
+        .background = COLOR(g_config.bgCol),
+        // everything that isn't there when a workspace is fullscreen has to fade in
+        .gap      = std::clamp(PROGRESS * g_config.gapSize->value() * SCALE / UNIT, 0.F, (float)m_shape.halfHeight),
+        .rounding = std::clamp(PROGRESS * g_config.rounding->value() * SCALE / KLEINUNIT, 0.F, (float)m_shape.kleinHeight / 2),
+    };
+
+    g_pDiskRenderer->begin();
+    g_pDiskRenderer->drawBackground(FRAME, m_emptyFB->getTexture(), g_config.emptyOpacity->value(), COLOR(g_config.emptyCol), PROGRESS * SCALE);
+
+    if (m_selected && !workspaceAt(*m_selected))
+        g_pDiskRenderer->drawTile(FRAME, *m_selected, m_emptyFB->getTexture(), {.borderColor = COLOR(g_config.hoverCol), .borderSize = BORDERSIZE});
+
+    for (const auto& t : m_tiles) {
+        const bool HOVERED = m_selected && sameTile(*m_selected, t.placement);
+        const bool ACTIVE  = t.workspace == m_activeWorkspace;
+
+        g_pDiskRenderer->drawTile(FRAME, t.placement, (t.fb ? t.fb : m_emptyFB)->getTexture(),
+                                  {
+                                      .borderColor = COLOR(HOVERED ? g_config.hoverCol : g_config.activeCol),
+                                      .borderSize  = HOVERED || ACTIVE ? BORDERSIZE : 0.F,
+                                  });
+    }
+
+    g_pDiskRenderer->end();
 }
 
-static Vector2D lerp(const Vector2D& from, const Vector2D& to, const float perc) {
-    return Vector2D{lerp(from.x, to.x, perc), lerp(from.y, to.y, perc)};
+void COverview::damage() {
+    if (const auto MONITOR = m_monitor.lock())
+        g_pHyprRenderer->damageMonitor(MONITOR);
 }
 
-void COverview::setClosing(bool closing_) {
-    closing = closing_;
+//
+// view
+//
+
+double COverview::diskRadius() const {
+    return std::min(m_resolution.x, m_resolution.y) / 2 * g_config.diskSize->value();
 }
 
-void COverview::resetSwipe() {
-    swipeWasCommenced = false;
+SProjection COverview::currentProjection() const {
+    const double T = m_progress->value();
+    // At 0, the tile in the center is a flat rectangle that fits the screen exactly.
+    return {.radius = std::lerp(m_resolution.x / 2 / m_shape.kleinWidth, diskRadius(), T), .lambda = std::clamp(T, 0.0, 1.0)};
+}
+
+SIsometry COverview::currentView() const {
+    const auto VIEW = interpolate(m_viewFrom, m_viewTo, m_pan->value());
+    return interpolate(m_zoom.inverse(), VIEW, std::min(m_progress->value() / m_viewProgress, 1.0));
+}
+
+void COverview::moveViewTo(const SIsometry& view) {
+    m_viewFrom = normalized(interpolate(m_viewFrom, m_viewTo, m_pan->value()));
+    m_viewTo   = normalized(view);
+    m_pan->setValueAndWarp(0.F);
+    *m_pan = 1.F;
+}
+
+// Continue from what's visible right now, regardless of which animations got us here.
+void COverview::freezeView() {
+    const auto VIEW = normalized(currentView());
+    m_viewFrom = m_viewTo = VIEW;
+    m_pan->setValueAndWarp(1.F);
+    m_viewProgress = std::max(m_progress->value(), 0.001F);
+}
+
+std::optional<SPoint> COverview::toView(const Vector2D& local) const {
+    const auto POS = local * m_monitor->m_scale - m_resolution / 2.0;
+    return currentProjection().unproject(POS.x, POS.y);
+}
+
+std::optional<SIsometry> COverview::tileAt(const Vector2D& local) const {
+    const auto POINT = toView(local);
+    if (!POINT)
+        return std::nullopt;
+
+    const auto VIEW = currentView();
+    const auto TILE = m_shape.tileAt(VIEW.inverse() * *POINT);
+    if (!withinReach(TILE.origin()))
+        return std::nullopt;
+
+    // There are always even smaller ones towards the edge
+    const auto BOUNDS = m_shape.bounds(VIEW * TILE, currentProjection());
+    if (std::max(BOUNDS.x2 - BOUNDS.x1, BOUNDS.y2 - BOUNDS.y1) < MIN_CLICKABLE * m_monitor->m_scale)
+        return std::nullopt;
+    return TILE;
+}
+
+//
+// closing
+//
+
+void COverview::destroyLater() {
+    if (m_destroyQueued)
+        return;
+
+    m_destroyQueued = true;
+    damage();
+    // we might be in a callback of something we own
+    g_pEventLoopManager->doLater([] {
+        if (g_pOverview && g_pOverview->m_destroyQueued)
+            g_pOverview.reset();
+    });
+}
+
+void COverview::select() {
+    closeTo(m_selected.value_or(home()), true);
+}
+
+void COverview::close() {
+    closeTo(home(), false);
+}
+
+void COverview::closeTo(const SIsometry& placement, bool switchWorkspace) {
+    if (m_closing || m_destroyQueued)
+        return;
+
+    m_closing = true;
+    m_swiping = false;
+    m_pointer = {};
+
+    // the way around that's on the screen right now
+    freezeView();
+    m_zoom = upright(m_viewTo, placement);
+
+    if (switchWorkspace && !sameTile(m_zoom, home())) {
+        const auto  MONITOR = m_monitor.lock();
+        const auto  OLD     = m_activeWorkspace;
+        const auto  TILE    = workspaceAt(m_zoom);
+        // This is the only place where new workspaces come from
+        const auto  NAME = TILE ? TILE->workspace->addressableName() : newWorkspaceAt(m_zoom);
+
+        Desktop::focusState()->rawMonitorFocus(MONITOR);
+        // it would cover the workspace that was selected
+        MONITOR->setSpecialWorkspace(nullptr);
+        const auto RESULT = TILE ? Config::Actions::changeWorkspace(TILE->workspace.lock()) : Config::Actions::changeWorkspace(NAME);
+        if (!RESULT)
+            LOG(Log::ERR, "[hyprbolic] couldn't switch to workspace {}: {}", NAME, RESULT.error().message);
+
+        if (MONITOR->m_activeWorkspace && MONITOR->m_activeWorkspace != OLD) {
+            // We are the animation, skip the normal one
+            Animation::Workspace::startAnimation(OLD, Animation::Workspace::ANIMATION_TYPE_OUT, false, true);
+            Animation::Workspace::startAnimation(MONITOR->m_activeWorkspace, Animation::Workspace::ANIMATION_TYPE_IN, true, true);
+            m_activeWorkspace = MONITOR->m_activeWorkspace;
+        } else
+            m_zoom = upright(m_viewTo, home());
+    }
+
+    // From now on it's here, and this way around
+    m_layout.claim(m_activeWorkspace->addressableName(), m_zoom);
+    std::erase_if(m_tiles, [&](const auto& t) { return t.workspace == m_activeWorkspace && !sameTile(t.placement, m_zoom); });
+    syncWorkspaces();
+
+    // there is nothing to animate, so the callback wouldn't be called
+    if (m_progress->value() <= 0.F) {
+        destroyLater();
+        return;
+    }
+
+    *m_progress = 0.F;
+    m_progress->setCallbackOnEnd([this](auto) { destroyLater(); });
+    damage();
+}
+
+bool COverview::cancelClosing() {
+    if (!m_closing || m_destroyQueued)
+        return false;
+
+    m_closing = false;
+    m_selected.reset();
+    // it would destroy us
+    m_progress->setCallbackOnEnd([](auto) {});
+    return true;
+}
+
+void COverview::reopen() {
+    if (!cancelClosing())
+        return;
+
+    *m_progress = 1.F;
+    damage();
+}
+
+bool COverview::isClosing() const {
+    return m_closing;
+}
+
+//
+// input
+//
+
+void COverview::onSwipeBegin() {
+    if (m_closing && !cancelClosing())
+        return;
+
+    // Swiping while we are open closes us. If we were still closing, continue from there
+    m_swiping     = true;
+    m_swipeCloses = m_progress->goal() > 0.5F;
+    m_swipeStart  = m_swipeCloses ? 1.F : m_progress->value();
+    if (m_swipeCloses) {
+        m_progress->setValueAndWarp(1.F);
+        freezeView();
+        m_zoom = upright(m_viewTo, m_selected.value_or(home()));
+    }
 }
 
 void COverview::onSwipeUpdate(double delta) {
-    m_isSwiping = true;
+    if (!m_swiping || m_closing)
+        return;
 
-    static auto* const* PDISTANCE = (Hyprlang::INT* const*)HyprlandAPI::getConfigValue(PHANDLE, "plugin:hyprbolic:gesture_distance")->getDataStaticPtr();
-
-    const float         PERC               = closing ? std::clamp(delta / (double)**PDISTANCE, 0.0, 1.0) : 1.0 - std::clamp(delta / (double)**PDISTANCE, 0.0, 1.0);
-    const auto          WORKSPACE_FOCUS_ID = closing && closeOnID != -1 ? closeOnID : openedID;
-
-    Vector2D            tileSize = (pMonitor->m_size / SIDE_LENGTH);
-
-    const auto          SIZEMAX = pMonitor->m_size * pMonitor->m_size / tileSize;
-    const auto          POSMAX  = (-((pMonitor->m_size / (double)SIDE_LENGTH) * Vector2D{WORKSPACE_FOCUS_ID % SIDE_LENGTH, WORKSPACE_FOCUS_ID / SIDE_LENGTH}) * pMonitor->m_scale) *
-        (pMonitor->m_size / tileSize);
-
-    const auto SIZEMIN = pMonitor->m_size;
-    const auto POSMIN  = Vector2D{0, 0};
-
-    size->setValueAndWarp(lerp(SIZEMIN, SIZEMAX, PERC));
-    pos->setValueAndWarp(lerp(POSMIN, POSMAX, PERC));
+    const double PERC = std::max(delta / std::max<double>(g_config.gestureDistance->value(), 1), 0.0);
+    m_progress->setValueAndWarp(std::clamp(m_swipeStart + (m_swipeCloses ? -PERC : PERC), 0.0, 1.0));
+    damage();
 }
 
 void COverview::onSwipeEnd() {
-    if (closing || !m_isSwiping)
+    if (!m_swiping || m_closing)
         return;
 
-    const auto SIZEMIN = pMonitor->m_size;
-    const auto SIZEMAX = pMonitor->m_size * pMonitor->m_size / (pMonitor->m_size / SIDE_LENGTH);
-    const auto PERC    = (size->value() - SIZEMIN).x / (SIZEMAX - SIZEMIN).x;
-    if (PERC > 0.5) {
-        close();
+    m_swiping = false;
+    if (m_progress->value() < 0.5F)
+        closeTo(m_zoom, m_swipeCloses);
+    else
+        *m_progress = 1.F;
+}
+
+bool COverview::isSwiping() const {
+    return m_swiping;
+}
+
+bool COverview::handlesInputAt(const Vector2D& global) const {
+    return !m_closing && !m_destroyQueued && m_monitor && m_monitor->logicalBox().containsPoint(global) && !g_pSessionLockManager->isSessionLocked();
+}
+
+void COverview::onPointerDown(const Vector2D& local) {
+    m_pointer = {.down = true, .start = local, .last = local};
+    if (!m_swiping)
+        m_selected = tileAt(local);
+    damage();
+}
+
+void COverview::onPointerMove(const Vector2D& local) {
+    if (m_swiping)
+        return;
+
+    // not while we're still opening, the view is not ours yet
+    if (m_pointer.down && !m_pointer.dragging && !m_progress->isBeingAnimated() && local.distance(m_pointer.start) > DRAG_THRESHOLD) {
+        m_pointer.dragging = true;
+        m_pointer.last     = m_pointer.start;
+        m_selected.reset();
+        freezeView();
+    }
+
+    if (m_pointer.dragging) {
+        // Keep the point that was grabbed below the pointer
+        const auto FROM = toView(m_pointer.last), TO = toView(local);
+        if (FROM && TO) {
+            const auto VIEW = normalized(drag(*FROM, *TO) * m_viewTo);
+            if (withinReach(VIEW.origin()))
+                m_viewFrom = m_viewTo = VIEW;
+            m_pointer.last = local;
+        }
+        damage();
         return;
     }
-    *size = pMonitor->m_size;
-    *pos  = {0, 0};
 
-    size->setCallbackOnEnd([this](WP<Hyprutils::Animation::CBaseAnimatedVariable> thisptr) { redrawAll(true); });
+    const auto TILE = tileAt(local);
+    if (TILE.has_value() != m_selected.has_value() || (TILE && !sameTile(*TILE, *m_selected))) {
+        m_selected = TILE;
+        damage();
+    }
+}
 
-    swipeWasCommenced = false;
-    m_isSwiping       = false;
+void COverview::onPointerUp() {
+    const auto POINTER = std::exchange(m_pointer, {});
+    if (!POINTER.down || m_swiping)
+        return;
+
+    if (!POINTER.dragging) {
+        if (m_selected)
+            select();
+        return;
+    }
+
+    // In hyperbolic space, dragging things around in a circle rotates them. Turn whatever is in the center upright again.
+    const auto CENTER = upright(m_viewTo, m_shape.tileAt(m_viewTo.inverse().origin()));
+    moveViewTo(rotation(-decompose(m_viewTo * CENTER).angle) * m_viewTo);
+}
+
+void COverview::onKey(const IKeyboard::SKeyEvent& e, Event::SCallbackInfo& info) {
+    if (e.state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        info.cancelled = info.cancelled || m_swallowedKeys.erase(e.keycode);
+        return;
+    }
+
+    if (m_closing || m_destroyQueued || m_swiping || m_pointer.down || Desktop::focusState()->monitor() != m_monitor || g_pSessionLockManager->isSessionLocked() ||
+        g_pInputManager->getModsFromAllKBs() & ~(Input::HL_MODIFIER_CAPS | Input::HL_MODIFIER_MOD2 /* num lock */))
+        return;
+
+    int direction = -1; // as in STile::neighbors()
+    switch (e.keycode) {
+        case KEY_RIGHT: direction = 0; break;
+        case KEY_DOWN: direction = 1; break;
+        case KEY_LEFT: direction = 2; break;
+        case KEY_UP: direction = 3; break;
+        case KEY_ENTER:
+        case KEY_KPENTER:
+        case KEY_ESC: break;
+        default: return;
+    }
+
+    info.cancelled = true;
+    m_swallowedKeys.emplace(e.keycode);
+
+    if (e.keycode == KEY_ESC)
+        close();
+    else if (e.keycode == KEY_ENTER || e.keycode == KEY_KPENTER)
+        select();
+    else {
+        const auto NEXT = m_shape.neighbors(upright(m_viewTo, m_selected.value_or(home())))[direction];
+        if (!withinReach(NEXT.origin()))
+            return;
+        m_selected = NEXT;
+        moveViewTo(NEXT.inverse());
+        damage();
+    }
+}
+
+void COverview::registerListeners() {
+    auto&      events = Event::bus()->m_events;
+
+    const auto LOCAL = [this] { return g_pInputManager->getMouseCoordsInternal() - m_monitor->m_position; };
+
+    const auto REFRESH = [this] {
+        m_refreshUntil = Time::steadyNow() + REFRESH_TIME;
+        damage();
+    };
+    m_listeners.emplace_back(events.window.open.listen([REFRESH](PHLWINDOW) { REFRESH(); }));
+    m_listeners.emplace_back(events.window.close.listen([REFRESH](PHLWINDOW) { REFRESH(); }));
+    m_listeners.emplace_back(events.window.moveToWorkspace.listen([REFRESH](PHLWINDOW, PHLWORKSPACE) { REFRESH(); }));
+
+    m_listeners.emplace_back(events.input.mouse.move.listen([this, LOCAL](Vector2D, Event::SCallbackInfo& info) {
+        if (!handlesInputAt(g_pInputManager->getMouseCoordsInternal()))
+            return;
+        info.cancelled = true;
+        onPointerMove(LOCAL());
+    }));
+
+    m_listeners.emplace_back(events.input.mouse.button.listen([this, LOCAL](IPointer::SButtonEvent e, Event::SCallbackInfo& info) {
+        if (e.state == WL_POINTER_BUTTON_STATE_RELEASED) {
+            // whoever got the press gets the release
+            if (!m_swallowedButtons.erase(e.button))
+                return;
+            info.cancelled = true;
+            if (e.button == BTN_LEFT && !m_closing)
+                onPointerUp();
+            return;
+        }
+
+        if (!handlesInputAt(g_pInputManager->getMouseCoordsInternal()))
+            return;
+        info.cancelled = true;
+        m_swallowedButtons.emplace(e.button);
+        if (e.button == BTN_LEFT)
+            onPointerDown(LOCAL());
+    }));
+
+    m_listeners.emplace_back(events.input.mouse.axis.listen([this](IPointer::SAxisEvent, Event::SCallbackInfo& info) {
+        // don't scroll in windows that aren't really there
+        if (handlesInputAt(g_pInputManager->getMouseCoordsInternal()))
+            info.cancelled = true;
+    }));
+
+    m_listeners.emplace_back(events.input.touch.down.listen([this](ITouch::SDownEvent e, Event::SCallbackInfo& info) {
+        if (!m_monitor || (e.device && !e.device->m_boundOutput.empty() && e.device->m_boundOutput != m_monitor->m_name) ||
+            !handlesInputAt(m_monitor->m_position + e.pos * m_monitor->m_size))
+            return;
+        info.cancelled = true;
+        if (!m_touchID) {
+            m_touchID = e.touchID;
+            onPointerDown(e.pos * m_monitor->m_size);
+        }
+    }));
+
+    m_listeners.emplace_back(events.input.touch.motion.listen([this](ITouch::SMotionEvent e, Event::SCallbackInfo& info) {
+        if (m_closing || m_touchID != e.touchID || !m_monitor)
+            return;
+        info.cancelled = true;
+        onPointerMove(e.pos * m_monitor->m_size);
+    }));
+
+    m_listeners.emplace_back(events.input.touch.up.listen([this](ITouch::SUpEvent e, Event::SCallbackInfo& info) {
+        if (m_touchID != e.touchID)
+            return;
+        info.cancelled = true;
+        m_touchID.reset();
+        if (!m_closing)
+            onPointerUp();
+    }));
+
+    m_listeners.emplace_back(events.input.keyboard.key.listen([this](IKeyboard::SKeyEvent e, Event::SCallbackInfo& info) { onKey(e, info); }));
 }

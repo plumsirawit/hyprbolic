@@ -6,9 +6,27 @@ else
 endif
 
 CXXFLAGS ?= -O2
-CXXFLAGS += -shared -fPIC -std=c++2b -Wno-narrowing
+CXXFLAGS += -fPIC -std=c++2b -Wno-narrowing
+CXXFLAGS += $(EXTRA_FLAGS) $(shell pkg-config --cflags pixman-1 libdrm hyprland pangocairo libinput libudev wayland-server xkbcommon lua)
 
-all:
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(EXTRA_FLAGS) main.cpp overview.cpp BolicGesture.cpp OverviewPassElement.cpp -o hyprbolic.so `pkg-config --cflags pixman-1 libdrm hyprland pangocairo libinput libudev wayland-server xkbcommon`
+SRC = main.cpp overview.cpp BolicGesture.cpp OverviewPassElement.cpp DiskRenderer.cpp
+OBJ = $(SRC:%.cpp=build/%.o)
+
+all: hyprbolic.so
+
+hyprbolic.so: $(OBJ)
+	$(CXX) -shared $(LDFLAGS) $^ -o $@
+
+build/%.o: %.cpp $(wildcard *.hpp) Makefile
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+test:
+	@mkdir -p build
+	$(CXX) -std=c++2b tests/geometry.cpp -o build/geometry
+	./build/geometry
+
 clean:
-	rm ./hyprbolic.so
+	rm -rf ./build/*.o ./build/geometry ./hyprbolic.so
+
+.PHONY: all test clean
