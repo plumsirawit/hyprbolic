@@ -7,11 +7,11 @@ class CBolicGesture : public ITrackpadGesture {
     CBolicGesture()          = default;
     virtual ~CBolicGesture() = default;
 
-    virtual void begin(const ITrackpadGesture::STrackpadGestureBegin& e);
-    virtual void update(const ITrackpadGesture::STrackpadGestureUpdate& e);
-    virtual void end(const ITrackpadGesture::STrackpadGestureEnd& e);
+    virtual void begin(const ITrackpadGesture::STrackpadGestureBegin& e) override;
+    virtual void update(const ITrackpadGesture::STrackpadGestureUpdate& e) override;
+    virtual void end(const ITrackpadGesture::STrackpadGestureEnd& e) override;
 
   private:
-    float m_lastDelta   = 0.F;
+    float m_delta       = 0.F;
     bool  m_firstUpdate = false;
 };

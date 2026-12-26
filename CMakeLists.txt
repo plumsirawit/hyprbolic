@@ -7,9 +7,10 @@ project(hyprbolic
 
 set(CMAKE_CXX_STANDARD 23)
 
-file(GLOB_RECURSE SRC "*.cpp")
+file(GLOB SRC "*.cpp")
 
 add_library(hyprbolic SHARED ${SRC})
+set_target_properties(hyprbolic PROPERTIES PREFIX "")
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(deps REQUIRED IMPORTED_TARGET
@@ -17,11 +18,13 @@ pkg_check_modules(deps REQUIRED IMPORTED_TARGET
     libdrm
     libinput
     libudev
+    lua
     pangocairo
     pixman-1
     wayland-server
     xkbcommon
 )
-target_link_libraries(hyprbolic PRIVATE rt PkgConfig::deps)
+target_compile_options(hyprbolic PRIVATE -Wno-narrowing)
+target_include_directories(hyprbolic PRIVATE ${deps_INCLUDE_DIRS})
 
 install(TARGETS hyprbolic)
