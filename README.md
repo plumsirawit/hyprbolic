@@ -2,6 +2,8 @@
 
 `hyprbolic` is a workspace overview plugin for [Hyprland](https://hyprland.org). It's based on `hyprexpo`, but instead of a flat grid, the workspaces are tiles in the hyperbolic plane, shown in the Poincaré disk.
 
+![Zooming out of a workspace, dragging the plane around and going to other workspaces](assets/demo.webp)
+
 - Zooms seamlessly out of the current workspace, and into the selected one
 - Infinitely many tiles: every tile of the plane is a place for a workspace, and it's created when you go there
 - Drag the plane around to look at the other workspaces
@@ -141,8 +143,10 @@ Layers on the overlay level (e.g. programs that draw their own cursor) aren't a 
 
 ## Credits
 
-- [hyprexpo](https://github.com/hyprwm/hyprland-plugins), which this plugin was forked from
-- [poincare-disk](https://github.com/MasterIceZ/poincare-disk) by [Icy](https://github.com/MasterIceZ), the shader that this started with, used with permission. Thanks to Icy!
+- [hyprexpo](https://github.com/hyprwm/hyprland-plugins), which this plugin was forked from.
+- I proposed this idea, where some of my friends supported to turn it into a real plugin.
+- [Icy](https://github.com/MasterIceZ) helped me by creating the [poincare-disk](https://github.com/MasterIceZ/poincare-disk) shader demo that this started with, used with permission. Thanks to Icy!
+- [Claude Code (Opus 5.6)](https://github.com/claude) did the main implementation starting from our small demo. Thanks to Claude!
 
 ## License
 

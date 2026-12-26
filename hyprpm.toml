@@ -1,6 +1,9 @@
 [repository]
 name = "hyprbolic"
 authors = ["plumsirawit", "MasterIceZ"]
+commit_pins = [
+    ["11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947", "5557491b350e13f7f3ce932435a0ceb0e2bb2ccb"], # 0.57.2
+]
 
 [hyprbolic]
 description = "An overview of your workspaces in hyperbolic space"
