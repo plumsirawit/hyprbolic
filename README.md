@@ -7,19 +7,54 @@
 - Drag the plane around to look at the other workspaces
 - Works with the mouse, keyboard, touch and trackpad gestures
 
-Requires Hyprland 0.57 with a Lua config (developed for 0.57.2). Plugins have to be built for the exact Hyprland version you are running, so rebuild it after every update.
+Requires Hyprland 0.57 with a Lua config (developed for 0.57.2).
 
 ## Installing
 
+### With hyprpm
+
+This is the recommended way. `hyprpm` builds the plugin for the Hyprland version you are running. Some distributions, e.g. Arch, have it in a separate package.
+
 ```sh
+hyprpm update
+hyprpm add https://github.com/plumsirawit/hyprbolic
+hyprpm enable hyprbolic
+hyprpm reload
+```
+
+To load it whenever Hyprland starts, add this to `~/.config/hypr/hyprland.lua`:
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("hyprpm reload")
+end)
+```
+
+After updating Hyprland, run `hyprpm update` to rebuild it.
+
+### Manually
+
+You need a C++23 compiler, `make`, `pkg-config` and the headers of Hyprland and its dependencies, including Lua.
+
+```sh
+git clone https://github.com/plumsirawit/hyprbolic
+cd hyprbolic
 make
 ```
 
-Then load it in `~/.config/hypr/hyprland.lua`. The plugin is loaded after the config was read for the first time, which is why the part that uses it has to be guarded. The config is read again once it's there.
+Then load it in `~/.config/hypr/hyprland.lua`. The path has to be absolute.
 
 ```lua
 hl.plugin.load("/path/to/hyprbolic/hyprbolic.so")
+```
 
+Plugins have to be built for the exact Hyprland version you are running, so run `make clean && make` after every update.
+
+### Setting it up
+
+Either way, add this to `~/.config/hypr/hyprland.lua` (after `hl.plugin.load`, if you use that):
+
+```lua
 if hl.plugin.hyprbolic then
     hl.config({
         plugin = {
@@ -34,6 +69,8 @@ if hl.plugin.hyprbolic then
     hl.plugin.hyprbolic.gesture({ fingers = 4, direction = "up" })
 end
 ```
+
+The `if` is needed because the config is read once before the plugin is there. It's read again after the plugin was loaded.
 
 ## Controls
 
@@ -105,4 +142,8 @@ Layers on the overlay level (e.g. programs that draw their own cursor) aren't a 
 ## Credits
 
 - [hyprexpo](https://github.com/hyprwm/hyprland-plugins), which this plugin was forked from
-- [poincare-disk](https://github.com/MasterIceZ/poincare-disk), the shader that this started with. Thanks to Icy!
+- [poincare-disk](https://github.com/MasterIceZ/poincare-disk) by [Icy](https://github.com/MasterIceZ), the shader that this started with, used with permission. Thanks to Icy!
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE).
